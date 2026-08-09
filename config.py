@@ -8,8 +8,8 @@ DELTA_API_KEY = ""
 DELTA_API_SECRET = ""
 
 # Telegram Bot Credentials
-TELEGRAM_BOT_TOKEN = "8742540304:AAEA7wfoePJOXp246jHt5-UzwT47ZPx3Zoo"
-TELEGRAM_CHAT_ID = "6003067884"
+TELEGRAM_BOT_TOKEN = ""
+TELEGRAM_CHAT_ID = ""
 
 # Symbol & Timeframes (Exact Delta Exchange India Contract Identifier)
 SYMBOL = "XAUTUSD"
