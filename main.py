@@ -1,30 +1,21 @@
-# ==========================================
-# FILE 10: main.py
-# ==========================================
 """
-Main execution script for SMC Delta Exchange Bot (XAUTUSD.P).
-Handles system path resolution automatically to support single-folder setups without import errors.
+Main entry point for SMC Trading Bot on Delta Exchange.
+Monitors 1-hour candle setups, calculates risk-based position size,
+places Market/Stop-Loss/Take-Profit orders, and sends real-time Telegram alerts.
 """
-
-import os
-import sys
-
-# AUTOMATIC MODULE RESOLUTION: Ensures Python finds all files in the directory
-PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
 
 import time
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
+from typing import Dict, Any
 
 import config
 from delta_client import DeltaClient
 from signal_engine import generate_signal
 from position_sizing import calculate_position_size
-from telegram_alerts import send_telegram_message
+from telegram_alerts import TelegramAlerts
 
-# Set up logging
+# Configure Logging
 logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s] [%(levelname)s] [%(name)s]: %(message)s"
@@ -32,119 +23,142 @@ logging.basicConfig(
 logger = logging.getLogger("MainBot")
 
 
-class SMCExecutionEngine:
-    """Core Trading Execution Engine."""
-
+class SMCTradingBot:
     def __init__(self) -> None:
-        self.client = DeltaClient(
-            api_key=config.DELTA_API_KEY,
-            api_secret=config.DELTA_API_SECRET
-        )
-        self.daily_trade_count = 0
-        self.last_trade_day = datetime.now(timezone.utc).date()
-        self.last_signal_time = None
+        self.client = DeltaClient(config.DELTA_API_KEY, config.DELTA_API_SECRET)
+        self.alerts = TelegramAlerts(config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_CHAT_ID)
+        self.trades_today = 0
+        self.last_trade_day = datetime.utcnow().day
 
     def _reset_daily_counter_if_needed(self) -> None:
-        """Resets trade counter every UTC midnight."""
-        today = datetime.now(timezone.utc).date()
-        if today != self.last_trade_day:
-            self.daily_trade_count = 0
-            self.last_trade_day = today
-            logger.info("New UTC day detected. Resetting daily trade counter.")
+        """Resets daily trade execution limit counter on UTC day rollover."""
+        current_day = datetime.utcnow().day
+        if current_day != self.last_trade_day:
+            logger.info("New trading day detected (UTC). Resetting daily trade counter.")
+            self.trades_today = 0
+            self.last_trade_day = current_day
 
     def run_iteration(self) -> None:
-        """Runs single scan cycle."""
+        """Executes a single 1-hour market scan iteration."""
         self._reset_daily_counter_if_needed()
 
-        if self.daily_trade_count >= config.MAX_TRADES_PER_DAY:
-            logger.info(f"Daily limit reached ({config.MAX_TRADES_PER_DAY} trades). Waiting for next day...")
-            return
-
-        # Check existing open position
+        # Check existing open positions
         open_positions = self.client.get_open_positions(config.SYMBOL)
-        if len(open_positions) > 0:
-            logger.info(f"Active position exists for {config.SYMBOL}. Skipping scan...")
+        if open_positions:
+            logger.info(f"Active position exists for {config.SYMBOL}. Skipping signal evaluation.")
             return
 
-        # Fetch market candles
-        df_15m = self.client.get_candles(config.SYMBOL, config.LTF_TIMEFRAME, limit=config.CANDLE_FETCH_LIMIT)
-        df_1h = self.client.get_candles(config.SYMBOL, config.HTF_TIMEFRAME, limit=config.CANDLE_FETCH_LIMIT)
-
-        if df_15m.empty or df_1h.empty:
-            logger.warning("Failed to fetch candle data. Retrying next cycle...")
+        # Check daily trade count limit
+        if self.trades_today >= config.MAX_TRADES_PER_DAY:
+            logger.info(f"Daily max trades limit reached ({self.trades_today}/{config.MAX_TRADES_PER_DAY}). Skipping.")
             return
 
-        # Generate SMC Signal
-        signal = generate_signal(df_15m, df_1h)
-        if not signal:
+        # Fetch 1H (Execution) and 4H (Macro Context) Candles
+        df_1h = self.client.get_candles(config.SYMBOL, config.LTF_TIMEFRAME, config.CANDLE_FETCH_LIMIT)
+        df_4h = self.client.get_candles(config.SYMBOL, config.HTF_TIMEFRAME, config.CANDLE_FETCH_LIMIT)
+
+        if df_1h.empty:
+            logger.warning("Failed to fetch 1h candle data. Retrying next cycle...")
+            return
+
+        # Evaluate Signal Engine
+        signal = generate_signal(df_1h, df_4h)
+
+        if signal:
+            logger.info(f"VALID SMC SIGNAL DETECTED: {signal}")
+
+            # Fetch available wallet balance
+            balance = self.client.get_wallet_balance()
+            if balance <= 0:
+                logger.error("Insufficient wallet balance to place trade.")
+                return
+
+            side = signal["side"]
+            entry_price = signal["entry"]
+            sl_price = signal["sl"]
+            tp_price = signal["tp"]
+
+            # Calculate Risk-Based Position Size
+            size = calculate_position_size(
+                account_balance=balance,
+                risk_pct=config.RISK_PER_TRADE_PCT,
+                entry_price=entry_price,
+                sl_price=sl_price
+            )
+
+            if size <= 0:
+                logger.warning("Calculated position size is 0 or invalid. Trade skipped.")
+                return
+
+            # Cancel any existing stale pending orders
+            self.client.cancel_open_orders(config.SYMBOL)
+
+            # Determine execution order sides
+            order_side = "buy" if side == "LONG" else "sell"
+            exit_side = "sell" if side == "LONG" else "buy"
+
+            # 1. Place Market Order
+            order_res = self.client.place_order(
+                symbol=config.SYMBOL,
+                size=size,
+                side=order_side,
+                order_type="market_order"
+            )
+
+            if not order_res:
+                logger.error("Failed to place market order.")
+                return
+
+            # 2. Place Stop-Loss Trigger Order
+            sl_res = self.client.place_stop_loss_order(
+                symbol=config.SYMBOL,
+                size=size,
+                side=exit_side,
+                stop_price=sl_price
+            )
+
+            # 3. Place Take-Profit Trigger Order
+            tp_res = self.client.place_take_profit_order(
+                symbol=config.SYMBOL,
+                size=size,
+                side=exit_side,
+                stop_price=tp_price
+            )
+
+            # Increment daily trade counter
+            self.trades_today += 1
+
+            # Send Telegram Alert
+            alert_msg = (
+                f"🚨 *SMC TRADE EXECUTED (1H)* 🚨\n"
+                f"*Symbol*: `{config.SYMBOL}`\n"
+                f"*Side*: `{side}`\n"
+                f"*Size*: `{size} Contracts`\n"
+                f"*Entry*: `{entry_price}`\n"
+                f"*Stop Loss*: `{sl_price}`\n"
+                f"*Take Profit*: `{tp_price}`\n"
+                f"*Risk-to-Reward*: `1:{config.RISK_REWARD_RATIO}`\n"
+                f"*Time*: `{signal['timestamp']}`"
+            )
+            self.alerts.send_alert(alert_msg)
+
+        else:
             logger.info("Scanning market... No active SMC setup found.")
-            return
 
-        if self.last_signal_time == signal["timestamp"]:
-            return
-        self.last_signal_time = signal["timestamp"]
-
-        # Calculate lot size
-        balance = self.client.get_wallet_balance()
-        qty = calculate_position_size(
-            account_balance=balance,
-            risk_pct=config.RISK_PER_TRADE_PCT,
-            entry_price=signal["entry"],
-            sl_price=signal["sl"]
-        )
-
-        if qty <= 0:
-            logger.error("Calculated order quantity is 0. Skipping trade.")
-            return
-
-        logger.info(f"Signal Detected! Executing {signal['side']} | Entry: {signal['entry']} | SL: {signal['sl']} | TP: {signal['tp']}")
-
-        # Place market order
-        side = "buy" if signal["side"] == "LONG" else "sell"
-        order_res = self.client.place_order(config.SYMBOL, qty, side, order_type="market_order")
-
-        if "result" not in order_res:
-            logger.error(f"Order placement failed: {order_res}")
-            send_telegram_message(f"⚠️ *Order Placement Failed*: `{order_res}`")
-            return
-
-        # Place SL and TP
-        sl_tp_side = "sell" if signal["side"] == "LONG" else "buy"
-        self.client.place_stop_loss_order(config.SYMBOL, qty, sl_tp_side, signal["sl"])
-        self.client.place_take_profit_order(config.SYMBOL, qty, sl_tp_side, signal["tp"])
-
-        self.daily_trade_count += 1
-
-        # Telegram Alert
-        alert_msg = (
-            f"📢 *{config.SYMBOL} {signal['side']}*\n"
-            f"Entry: {signal['entry']:.2f}\n"
-            f"SL: {signal['sl']:.2f}\n"
-            f"TP: {signal['tp']:.2f}\n"
-            f"RR: 1:{int(signal['rr'])}\n"
-            f"Time: {signal['timestamp']}"
-        )
-        send_telegram_message(alert_msg)
-
-    def start(self) -> None:
-        """Starts loop running every 60 seconds."""
-        logger.info(f"Initializing SMC Trading Bot for {config.SYMBOL}...")
-        send_telegram_message(f"🚀 *SMC Trading Bot Initialized for {config.SYMBOL}*")
+    def start(self, poll_interval_seconds: int = 60) -> None:
+        """Starts continuous bot monitoring loop."""
+        logger.info(f"Initializing SMC Trading Bot for {config.SYMBOL} on 1H timeframe...")
+        self.alerts.send_alert(f"🤖 *SMC Trading Bot Started* for `{config.SYMBOL}` (1H Execution)")
 
         while True:
             try:
                 self.run_iteration()
-            except KeyboardInterrupt:
-                logger.info("Manual shutdown triggered. Terminating gracefully...")
-                send_telegram_message("🛑 *SMC Bot Shutdown Gracefully*")
-                sys.exit(0)
-            except Exception as err:
-                logger.error(f"Error in execution cycle: {err}", exc_info=True)
-                send_telegram_message(f"⚠️ *Execution Error*: `{err}`")
+            except Exception as error:
+                logger.error(f"Unexpected error in bot execution loop: {error}", exc_info=True)
 
-            time.sleep(60)
+            time.sleep(poll_interval_seconds)
 
 
 if __name__ == "__main__":
-    bot = SMCExecutionEngine()
-    bot.start()
+    bot = SMCTradingBot()
+    bot.start(poll_interval_seconds=60)

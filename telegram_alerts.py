@@ -1,37 +1,50 @@
 """
-Telegram notification module for dispatching execution alerts.
+Telegram Alert Handler for sending real-time trade notifications.
 """
 
 import logging
 import requests
-import config
 
 logger = logging.getLogger("TelegramAlerts")
 
 
-def send_telegram_message(message: str) -> bool:
-    """Sends Markdown message via Telegram Bot API."""
-    if not config.TELEGRAM_BOT_TOKEN or config.TELEGRAM_BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
-        logger.warning("Telegram Bot Token is missing in config.py.")
-        return False
+class TelegramAlerts:
+    def __init__(self, bot_token: str, chat_id: str) -> None:
+        """
+        Initialize Telegram Alert Client.
 
-    if not config.TELEGRAM_CHAT_ID or config.TELEGRAM_CHAT_ID == "YOUR_TELEGRAM_CHAT_ID":
-        logger.warning("Telegram Chat ID is missing in config.py.")
-        return False
+        :param bot_token: Telegram Bot API Token from @BotFather.
+        :param chat_id: Telegram Chat ID.
+        """
+        self.bot_token = bot_token
+        self.chat_id = chat_id
+        self.api_url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
 
-    url = f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": config.TELEGRAM_CHAT_ID,
-        "text": message,
-        "parse_mode": "Markdown",
-        "disable_web_page_preview": True
-    }
+    def send_alert(self, message: str) -> bool:
+        """
+        Sends a Markdown-formatted alert message to Telegram.
 
-    try:
-        res = requests.post(url, json=payload, timeout=5)
-        res.raise_for_status()
-        logger.info("Telegram alert sent successfully.")
-        return True
-    except requests.RequestException as err:
-        logger.error(f"Failed to send Telegram message: {err}")
-        return False
+        :param message: Text string to send.
+        :return: True if sent successfully, False otherwise.
+        """
+        if not self.bot_token or not self.chat_id or "YOUR_TELEGRAM" in self.bot_token:
+            logger.warning("Telegram credentials placeholder detected. Skipping alert.")
+            return False
+
+        payload = {
+            "chat_id": self.chat_id,
+            "text": message,
+            "parse_mode": "Markdown"
+        }
+
+        try:
+            response = requests.post(self.api_url, json=payload, timeout=5)
+            if response.status_code == 200:
+                logger.info("Telegram alert sent successfully.")
+                return True
+            else:
+                logger.error(f"Failed to send Telegram alert: {response.text}")
+                return False
+        except Exception as error:
+            logger.error(f"Exception sending Telegram alert: {error}")
+            return False
